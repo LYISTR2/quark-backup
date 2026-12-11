@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+for _dir in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+  case ":$PATH:" in
+    *":$_dir:"*) ;;
+    *) PATH="${PATH:+$PATH:}$_dir" ;;
+  esac
+done
+unset _dir
+export PATH
+
 APP_NAME="quark-backup"
 REAL_HOME="${SUDO_USER:+$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)}"
 REAL_HOME="${REAL_HOME:-$HOME}"
@@ -9,10 +18,17 @@ DEFAULT_SKILL_DIR="$DEFAULT_DATA_DIR/vendor/quarkclouddrive"
 SKILL_DIR="${QUARK_SKILL_DIR:-$DEFAULT_SKILL_DIR}"
 RUNTIME_DIR="${QUARK_RUNTIME_DIR:-$DEFAULT_DATA_DIR/runtime}"
 CLI="$SKILL_DIR/scripts/quark-drive.cjs"
-INSTALLER="$SKILL_DIR/scripts/install.sh"
+SKILL_CONFIG_URL="${QUARK_SKILL_CONFIG_URL:-https://open-api-drive.quark.cn/agent/v1/skill_config}"
+AUTO_UPDATE="${QUARK_BACKUP_AUTO_UPDATE:-0}"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$REAL_HOME/.config}/$APP_NAME"
 CONFIG_FILE="$CONFIG_DIR/config.json"
 LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/$APP_NAME.lock"
+if [[ ${EUID:-$(id -u)} -eq 0 ]]; then
+  DEFAULT_LOG_FILE="/var/log/$APP_NAME.log"
+else
+  DEFAULT_LOG_FILE="$DEFAULT_DATA_DIR/$APP_NAME.log"
+fi
+LOG_FILE="${QUARK_BACKUP_LOG_FILE:-$DEFAULT_LOG_FILE}"
 SESSION_INPUT="夸克网盘一键交互式备份"
 SESSION_ID=""
 
@@ -32,24 +48,208 @@ usage() {
 夸克网盘一键交互式备份工具
 
 用法：
-  quark-backup.sh                 打开交互菜单
-  quark-backup.sh setup           交互设置备份来源、网盘目录和定时计划
-  quark-backup.sh setup --source /path [--source /path2] --remote-dir 服务器备份 --mode direct
-  quark-backup.sh login [授权码]  登录/重新授权（无授权码时显示授权入口）
-  quark-backup.sh status          查看账号、配置和定时任务状态
-  quark-backup.sh run             立即备份（默认原文件直传，不压缩）
-  quark-backup.sh schedule        安装/更新定时任务
-  quark-backup.sh disable         关闭定时任务
-  quark-backup.sh help            显示帮助
+  quark-backup                    打开交互菜单
+  quark-backup setup              交互设置备份来源、网盘目录和定时计划
+  quark-backup setup --source /path [--source /path2] --remote-dir 服务器备份 --mode direct
+  quark-backup login [授权码]     登录/授权（无授权码时显示授权入口）
+  quark-backup logout             撤销本机授权并清除本地登录态（切换账号前可用）
+  quark-backup unauthorize        获取夸克 App 解除授权地址
+  quark-backup status             查看账号、配置和定时任务状态
+  quark-backup run                立即备份（默认原文件直传，不压缩）
+  quark-backup schedule           安装/更新定时任务
+  quark-backup disable            关闭定时任务
+  quark-backup update [--force]   检查并安全更新夸克官方 CLI
+  quark-backup help               显示帮助
 
 环境变量：
   QUARK_SKILL_DIR                 自定义夸克 Skill 目录
   QUARK_BACKUP_KEEP_LOCAL         压缩模式下保留本地压缩包（1/0）
+  QUARK_BACKUP_AUTO_UPDATE        设为 1 时每次运行前自动检查官方 CLI 更新（默认 0）
+  QUARK_BACKUP_LOG_FILE           自定义定时任务日志路径
 EOF
 }
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || die "缺少命令：$1"
+}
+
+check_node_version() {
+  local ver
+  ver=$(node -v 2>/dev/null || true)
+  if [[ "$ver" =~ ^v([0-9]+)\. ]] && ((BASH_REMATCH[1] < 16)); then
+    die "Node.js 版本过低（需要 >= v16），当前：$ver"
+  fi
+}
+
+get_installed_skill_version() {
+  local md_ver="" cli_ver=""
+  if [[ -f "$SKILL_DIR/SKILL.md" ]]; then
+    md_ver=$(grep -oE 'version:[[:space:]]*[0-9]+\.[0-9]+\.[0-9]+' "$SKILL_DIR/SKILL.md" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+  fi
+  if [[ -f "$CLI" ]]; then
+    cli_ver=$(node "$CLI" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)
+  fi
+  if [[ -n "$md_ver" && "$md_ver" == "$cli_ver" ]]; then
+    printf '%s' "$cli_ver"
+  elif [[ -n "$cli_ver" ]]; then
+    printf '%s' "$cli_ver"
+  else
+    printf '%s' "$md_ver"
+  fi
+}
+
+version_is_newer() {
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+def parse(v):
+    nums = re.findall(r'\d+', v or '')
+    return tuple(int(x) for x in nums) if nums else ()
+remote, local = parse(sys.argv[1]), parse(sys.argv[2])
+sys.exit(0 if (remote and (not local or remote > local)) else 1)
+PY
+}
+
+fetch_skill_config() {
+  local req_id response parsed
+  req_id="$(date +%s)-$RANDOM"
+  if response=$(curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+      --connect-timeout 20 --max-time 60 "${SKILL_CONFIG_URL}?req_id=${req_id}"); then
+    parsed=$(python3 - "$response" <<'PY'
+import json, sys
+try:
+    payload = json.loads(sys.argv[1])
+    config = (payload.get('data') or {}).get('config') or payload.get('config') or {}
+    version = str(config.get('qkPanVersion') or '').strip()
+    url = str(config.get('qkPan') or '').strip()
+except Exception:
+    version = ''
+    url = ''
+if url.startswith('https://'):
+    print(version)
+    print(url)
+PY
+)
+    if [[ -n "$parsed" ]]; then
+      printf '%s\n' "$parsed"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+install_skill_archive() {
+  local url="$1"
+  local tmp_dir
+  tmp_dir=$(mktemp -d)
+  if ! curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+      --connect-timeout 20 --max-time 120 -o "$tmp_dir/skill.zip" "$url"; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  if ! python3 - "$tmp_dir/skill.zip" "$SKILL_DIR" <<'PY'
+import os, shutil, stat, sys, tempfile, zipfile
+
+archive, dest = sys.argv[1:]
+with zipfile.ZipFile(archive) as z:
+    for item in z.infolist():
+        name = item.filename
+        norm = os.path.normpath(name)
+        mode = (item.external_attr >> 16) & 0xFFFF
+        if name.startswith(('/', '\\')) or norm == '..' or norm.startswith('../'):
+            raise SystemExit(f'压缩包含不安全路径: {name}')
+        if stat.S_ISLNK(mode):
+            raise SystemExit(f'压缩包含符号链接: {name}')
+
+    stage = tempfile.mkdtemp(prefix='quark-skill-stage-')
+    try:
+        z.extractall(stage)
+        root = None
+        for dirpath, dirnames, filenames in os.walk(stage):
+            rel = os.path.relpath(dirpath, stage)
+            depth = 0 if rel == '.' else len(rel.split(os.sep))
+            if depth > 2:
+                dirnames[:] = []
+                continue
+            if 'SKILL.md' in filenames and os.path.isfile(os.path.join(dirpath, 'scripts', 'quark-drive.cjs')):
+                root = dirpath
+                break
+        if root is None:
+            raise SystemExit('压缩包缺少 SKILL.md 或 scripts/quark-drive.cjs')
+
+        os.makedirs(dest, mode=0o700, exist_ok=True)
+        os.chmod(dest, 0o700)
+
+        scripts_src = os.path.join(root, 'scripts')
+        scripts_dst = os.path.join(dest, 'scripts')
+        if os.path.exists(scripts_dst):
+            shutil.rmtree(scripts_dst)
+        shutil.copytree(scripts_src, scripts_dst)
+        for name in os.listdir(scripts_dst):
+            fpath = os.path.join(scripts_dst, name)
+            if os.path.isfile(fpath) and (name.endswith('.sh') or name == 'quark-drive.cjs'):
+                os.chmod(fpath, 0o755)
+
+        shutil.copy2(os.path.join(root, 'SKILL.md'), os.path.join(dest, 'SKILL.md'))
+
+        refs_src = os.path.join(root, 'references')
+        refs_dst = os.path.join(dest, 'references')
+        if os.path.isdir(refs_src):
+            if os.path.exists(refs_dst):
+                shutil.rmtree(refs_dst)
+            shutil.copytree(refs_src, refs_dst)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+PY
+  then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  rm -rf "$tmp_dir"
+  return 0
+}
+
+update_skill() {
+  local force=0 quiet=0
+  while (($#)); do
+    case "$1" in
+      --force) force=1; shift ;;
+      --quiet) quiet=1; shift ;;
+      *) die "未知 update 选项：$1" ;;
+    esac
+  done
+  require_command curl
+  require_command python3
+  require_command node
+  check_node_version
+
+  local config_out remote_ver remote_url local_ver
+  if ! config_out=$(fetch_skill_config); then
+    ((quiet)) || warn "无法连接夸克官方版本接口"
+    return 1
+  fi
+  remote_ver=$(printf '%s\n' "$config_out" | sed -n '1p')
+  remote_url=$(printf '%s\n' "$config_out" | sed -n '2p')
+  [[ -n "$remote_url" ]] || { ((quiet)) || warn "夸克官方版本接口未返回有效下载地址"; return 1; }
+  local_ver=$(get_installed_skill_version)
+
+  if ((!force)) && [[ -f "$CLI" && -n "$remote_ver" ]] && ! version_is_newer "$remote_ver" "$local_ver"; then
+    ((quiet)) || ok "夸克网盘官方 CLI 已是最新版本（${local_ver:-$remote_ver}）"
+    return 0
+  fi
+
+  ((quiet)) || info "正在更新夸克官方 CLI：${local_ver:-未安装} -> ${remote_ver:-最新}……"
+  if ! install_skill_archive "$remote_url"; then
+    ((quiet)) || warn "夸克官方 CLI 更新失败"
+    return 1
+  fi
+  if ! node "$CLI" --version >/dev/null 2>&1; then
+    ((quiet)) || warn "更新后的夸克官方 CLI 自检失败"
+    return 1
+  fi
+  local new_ver
+  new_ver=$(get_installed_skill_version)
+  ((quiet)) || ok "夸克网盘官方 CLI 已更新至 ${new_ver:-${remote_ver:-最新版本}}"
+  return 0
 }
 
 ensure_environment() {
@@ -58,10 +258,12 @@ ensure_environment() {
   require_command python3
   require_command tar
   require_command flock
+  check_node_version
   [[ -f "$CLI" ]] || die "未找到夸克网盘 Skill：$CLI"
-  [[ -f "$INSTALLER" ]] || die "Skill 安装检查脚本不存在：$INSTALLER"
-  if ! bash "$INSTALLER" >/dev/null; then
-    warn "夸克网盘 Skill 更新检查失败，继续使用已安装的 CLI"
+  if [[ "$AUTO_UPDATE" == "1" ]]; then
+    if ! update_skill --quiet; then
+      warn "夸克网盘 Skill 更新检查失败，继续使用已安装的 CLI"
+    fi
   fi
 }
 
@@ -78,15 +280,31 @@ run_cli() {
   [[ -n "$SESSION_ID" ]] || new_session_id
   install -d -m 0700 "$RUNTIME_DIR"
   (
+    umask 077
     cd "$RUNTIME_DIR"
     HERMES_SESSION_ID="${HERMES_SESSION_ID:-quark-backup-standalone}" \
       node "$CLI" "$@" --session-input "$SESSION_INPUT" --session-id "$SESSION_ID"
   )
 }
 
+tighten_auth_permissions() {
+  local auth_config
+  while IFS= read -r -d '' auth_config; do
+    chmod 600 "$auth_config"
+  done < <(find "$RUNTIME_DIR" "$SKILL_DIR" -maxdepth 3 -type f -name config.json -print0 2>/dev/null)
+}
+
+normalize_path() {
+  python3 - "$1" <<'PY'
+import os, sys
+raw = sys.argv[1].strip()
+print(os.path.abspath(os.path.expanduser(raw)) if raw else '', end='')
+PY
+}
+
 load_config() {
   SOURCE_PATHS=()
-  REMOTE_DIR="Hermes备份"
+  REMOTE_DIR="服务器备份"
   SCHEDULE="daily"
   SCHEDULE_TIME="03:30"
   WEEKDAY="0"
@@ -106,7 +324,7 @@ except Exception as e:
 version = int(d.get('version', 1) or 1)
 mode_default = 'archive' if version < 2 else 'direct'
 vals = [
-    d.get('remote_dir', 'Hermes备份'),
+    d.get('remote_dir', '服务器备份'),
     d.get('schedule', 'daily'),
     d.get('schedule_time', '03:30'),
     d.get('weekday', '0'),
@@ -200,23 +418,50 @@ for line in sys.stdin:
     except Exception:
         continue
     if obj.get("type")=="result": last=obj
-v=(last or {}).get("data",{}).get(field,"")
+data=(last or {}).get("data") or {}
+v=data.get(field,"")
 if isinstance(v,(dict,list)): print(json.dumps(v,ensure_ascii=False))
 else: print(v)' "$field"
 }
 
-show_user_info() {
-  local out code
+CLI_OUT=""
+CLI_ERR=""
+CLI_RC=0
+
+capture_cli() {
+  local err_file
+  err_file=$(mktemp)
   set +e
-  out=$(run_cli get-user-info 2>&1)
-  local rc=$?
+  CLI_OUT=$(run_cli "$@" 2>"$err_file")
+  CLI_RC=$?
   set -e
-  code=$(printf '%s\n' "$out" | json_result_code)
-  if [[ $rc -ne 0 || "$code" != "0" ]]; then
-    printf '%s\n' "$out" | json_result_message
+  CLI_ERR=$(cat "$err_file" 2>/dev/null || true)
+  rm -f "$err_file"
+}
+
+cli_error_message() {
+  local msg
+  msg=$(printf '%s\n' "$CLI_OUT" | json_result_message)
+  if [[ -n "$msg" && "$msg" != "未返回有效结果" ]]; then
+    printf '%s\n' "$msg"
+  elif [[ -n "$CLI_ERR" ]]; then
+    printf '%s\n' "$CLI_ERR"
+  elif [[ -n "$CLI_OUT" ]]; then
+    printf '%s\n' "$CLI_OUT"
+  else
+    printf '未返回有效结果\n'
+  fi
+}
+
+show_user_info() {
+  local code
+  capture_cli get-user-info
+  code=$(printf '%s\n' "$CLI_OUT" | json_result_code)
+  if [[ $CLI_RC -ne 0 || "$code" != "0" ]]; then
+    cli_error_message
     return 1
   fi
-  printf '%s\n' "$out" | python3 -c 'import json,sys
+  printf '%s\n' "$CLI_OUT" | python3 -c 'import json,sys
 last={}
 for line in sys.stdin:
     try:
@@ -224,8 +469,9 @@ for line in sys.stdin:
     except Exception:
         continue
     if o.get("type")=="result": last=o
-u=last.get("data",{}).get("userInfo",{})
-v=last.get("data",{}).get("vipInfo",{})
+data=last.get("data") or {}
+u=data.get("userInfo") or {}
+v=data.get("vipInfo") or {}
 used=int(v.get("used") or 0); cap=int(v.get("capacity") or 0)
 def fmt(n):
     units=["B","KB","MB","GB","TB","PB"]
@@ -243,58 +489,106 @@ if cap: print("空间：{} / {}".format(fmt(used), fmt(cap)))'
 login() {
   ensure_environment
   local token="${1:-}"
+  if [[ "$token" == "--token" ]]; then
+    token="${2:-}"
+    [[ -n "$token" ]] || die "--token 缺少授权码"
+  fi
   if [[ -z "$token" ]]; then
     info "正在生成授权入口……"
-    local out
-    set +e
-    out=$(run_cli login 2>&1)
-    local rc=$?
-    set -e
-    printf '%s\n' "$out" | python3 -c 'import json,re,sys
-text=sys.stdin.read(); msg=""
-for line in text.splitlines():
+    local code auth_url msg
+    capture_cli login
+    code=$(printf '%s\n' "$CLI_OUT" | json_result_code)
+    if [[ $CLI_RC -eq 0 && "$code" == "0" ]]; then
+      tighten_auth_permissions
+      ok "夸克网盘授权成功"
+      show_user_info || true
+      return 0
+    fi
+    if [[ "$code" == "-118" ]]; then
+      msg=$(cli_error_message)
+      warn "$msg"
+      info "如需切换账号或重新授权，请先运行：$0 logout（撤销本机授权）或 $0 unauthorize（获取夸克 App 解绑地址）"
+      return 1
+    fi
+    auth_url=$(python3 - "$CLI_OUT" "$CLI_ERR" <<'PY'
+import json, re, sys
+out, err = sys.argv[1], sys.argv[2]
+msg = ""
+for line in out.splitlines():
     try:
-        o=json.loads(line)
-        if o.get("type")=="result": msg=o.get("msg","")
-    except Exception: pass
-m=re.search(r"https://pan\.quark\.cn/[^\s]+", msg or text)
+        o = json.loads(line)
+        if o.get("type") == "result":
+            msg = o.get("msg", "")
+    except Exception:
+        pass
+m = re.search(r"https://pan\.quark\.cn/[^\s\"'<>）)]+", msg or out or err)
 if m:
-    print("请打开下面的地址，在夸克中确认授权：")
     print(m.group(0))
-    print("完成后，把页面显示的授权码粘贴回本工具。")
-else:
-    print(msg or text)'
-    if [[ -t 0 ]]; then
-      printf '授权码（直接回车取消）：'
-      IFS= read -r token
+PY
+)
+    if [[ -n "$auth_url" ]]; then
+      printf '请打开下面的地址，在夸克中确认授权：\n%s\n完成后，把页面显示的授权码粘贴回本工具。\n' "$auth_url"
+      if [[ -t 0 ]]; then
+        printf '授权码（直接回车取消）：'
+        IFS= read -r token
+      else
+        return "$CLI_RC"
+      fi
     else
-      return "$rc"
+      cli_error_message >&2
+      return 1
     fi
   fi
   [[ -n "$token" ]] || { warn "已取消登录"; return 1; }
-  local out code
-  set +e
-  out=$(run_cli login --token "$token" 2>&1)
-  local rc=$?
-  set -e
-  code=$(printf '%s\n' "$out" | json_result_code)
-  if [[ $rc -eq 0 && "$code" == "0" ]]; then
-    local auth_config
-    while IFS= read -r -d '' auth_config; do
-      chmod 600 "$auth_config"
-    done < <(find "$RUNTIME_DIR" "$SKILL_DIR" -maxdepth 3 -type f -name config.json -print0 2>/dev/null)
+  local code
+  capture_cli login --token "$token"
+  code=$(printf '%s\n' "$CLI_OUT" | json_result_code)
+  if [[ $CLI_RC -eq 0 && "$code" == "0" ]]; then
+    tighten_auth_permissions
     ok "夸克网盘授权成功"
     show_user_info || true
     return 0
   fi
-  printf '%s\n' "$out" | json_result_message >&2
+  cli_error_message >&2
   return 1
+}
+
+unauthorize() {
+  ensure_environment
+  local code revoke_url data_msg
+  capture_cli unauthorize
+  code=$(printf '%s\n' "$CLI_OUT" | json_result_code)
+  if [[ $CLI_RC -ne 0 || "$code" != "0" ]]; then
+    cli_error_message >&2
+    return 1
+  fi
+  revoke_url=$(printf '%s\n' "$CLI_OUT" | json_data_field revokeUrl)
+  data_msg=$(printf '%s\n' "$CLI_OUT" | json_data_field msg)
+  printf '%s\n' "${data_msg:-请使用「夸克网盘」独立端 App 打开以下地址完成解除授权：}"
+  [[ -n "$revoke_url" ]] && printf '%s\n' "$revoke_url"
+  printf '若无法扫码或直接打开，请在夸克网盘 App → 我的 → 登录授权管理 → 网盘 Skill 授权 中解除绑定。\n'
+  return 0
+}
+
+logout() {
+  ensure_environment
+  local code data_msg
+  capture_cli logout
+  code=$(printf '%s\n' "$CLI_OUT" | json_result_code)
+  if [[ $CLI_RC -ne 0 || "$code" != "0" ]]; then
+    cli_error_message >&2
+    return 1
+  fi
+  data_msg=$(printf '%s\n' "$CLI_OUT" | json_data_field msg)
+  ok "${data_msg:-已撤销本机授权并清除本地登录态}"
+  return 0
 }
 
 validate_sources() {
   ((${#SOURCE_PATHS[@]} > 0)) || die "尚未设置备份来源，请先运行 setup"
   local p
   for p in "${SOURCE_PATHS[@]}"; do
+    [[ "$p" == /* ]] || die "备份来源必须为绝对路径，请重新运行 setup：$p"
     [[ -e "$p" ]] || die "备份来源不存在：$p"
     case "$p" in
       /proc|/proc/*|/sys|/sys/*|/dev|/dev/*|/run|/run/*) die "不支持备份虚拟系统目录：$p" ;;
@@ -306,36 +600,30 @@ validate_sources() {
 }
 
 create_remote_folder() {
-  local out code fid msg
-  set +e
-  out=$(run_cli create-folder --dir-path "$REMOTE_DIR" --parent-fid 0 2>&1)
-  local rc=$?
-  set -e
-  code=$(printf '%s\n' "$out" | json_result_code)
-  if [[ $rc -ne 0 || "$code" != "0" ]]; then
-    msg=$(printf '%s\n' "$out" | json_result_message)
+  local code fid msg
+  capture_cli create-folder --dir-path "$REMOTE_DIR" --parent-fid 0
+  code=$(printf '%s\n' "$CLI_OUT" | json_result_code)
+  if [[ $CLI_RC -ne 0 || "$code" != "0" ]]; then
+    msg=$(cli_error_message)
     die "创建/查找网盘备份目录失败：$msg"
   fi
-  fid=$(printf '%s\n' "$out" | json_data_field fid)
+  fid=$(printf '%s\n' "$CLI_OUT" | json_data_field fid)
   [[ -n "$fid" ]] || die "网盘未返回备份目录标识"
   printf '%s' "$fid"
 }
 
 create_remote_snapshot_folder() {
-  local parent_fid="$1" stamp host name out code fid msg
+  local parent_fid="$1" stamp host name code fid msg
   stamp=$(date '+%Y%m%d-%H%M%S')
   host=$(hostname -s 2>/dev/null || printf 'host')
   name="${ARCHIVE_PREFIX}-${host}-${stamp}"
-  set +e
-  out=$(run_cli create-folder --dir-path "$name" --parent-fid "$parent_fid" 2>&1)
-  local rc=$?
-  set -e
-  code=$(printf '%s\n' "$out" | json_result_code)
-  if [[ $rc -ne 0 || "$code" != "0" ]]; then
-    msg=$(printf '%s\n' "$out" | json_result_message)
+  capture_cli create-folder --dir-path "$name" --parent-fid "$parent_fid"
+  code=$(printf '%s\n' "$CLI_OUT" | json_result_code)
+  if [[ $CLI_RC -ne 0 || "$code" != "0" ]]; then
+    msg=$(cli_error_message)
     die "创建本次备份目录失败：$msg"
   fi
-  fid=$(printf '%s\n' "$out" | json_data_field fid)
+  fid=$(printf '%s\n' "$CLI_OUT" | json_data_field fid)
   [[ -n "$fid" ]] || die "网盘未返回本次备份目录标识"
   printf '%s' "$fid"
 }
@@ -368,22 +656,19 @@ upload_paths() {
   local remote_fid="$1" failure_note="$2"
   shift 2
   local -a paths=("$@")
-  local out code msg path
+  local code msg path
   if ((${#paths[@]} == 1)); then
     info "正在上传 $(basename "${paths[0]}")……"
   else
     info "正在上传 ${#paths[@]} 个备份来源……"
   fi
-  set +e
-  out=$(run_cli upload "${paths[@]}" --parent-fid "$remote_fid" 2>&1)
-  local rc=$?
-  set -e
-  code=$(printf '%s\n' "$out" | json_result_code)
-  if [[ $rc -ne 0 || "$code" != "0" ]]; then
-    msg=$(printf '%s\n' "$out" | json_result_message)
+  capture_cli upload "${paths[@]}" --parent-fid "$remote_fid"
+  code=$(printf '%s\n' "$CLI_OUT" | json_result_code)
+  if [[ $CLI_RC -ne 0 || "$code" != "0" ]]; then
+    msg=$(cli_error_message)
     die "上传失败：$msg${failure_note:+（$failure_note）}"
   fi
-  path=$(printf '%s\n' "$out" | json_data_field fullPath)
+  path=$(printf '%s\n' "$CLI_OUT" | json_data_field fullPath)
   if [[ -n "$path" ]]; then
     ok "备份已上传到 $path"
   else
@@ -442,30 +727,45 @@ install_schedule() {
   validate_sources
   validate_time "$SCHEDULE_TIME" || die "时间格式必须为 HH:MM"
   require_command crontab
-  local cron_expr tmp current_file start end
+  local cron_expr tmp current_file start end node_bin
   cron_expr=$(schedule_cron_line)
+  node_bin=$(command -v node)
   start="# BEGIN QUARK-BACKUP"
   end="# END QUARK-BACKUP"
   tmp=$(mktemp)
   current_file=$(mktemp)
   crontab -l > "$current_file" 2>/dev/null || true
-  python3 - "$start" "$end" "$cron_expr" "$0" "$current_file" > "$tmp" <<'PY'
-import shlex, sys
-start,end,expr,script,path=sys.argv[1:]
-text=open(path, encoding='utf-8').read().splitlines()
-out=[]; inside=False
+  python3 - "$start" "$end" "$cron_expr" "$0" "$current_file" "$node_bin" "$LOG_FILE" > "$tmp" <<'PY'
+import os, shlex, shutil, sys
+start, end, expr, script, path, node_bin, log_file = sys.argv[1:]
+script_path = os.path.abspath(script) if os.path.exists(script) else (shutil.which(script) or script)
+base_dirs = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin']
+node_dir = os.path.dirname(os.path.abspath(node_bin)) if node_bin else ''
+cron_dirs = ([node_dir] if node_dir and node_dir not in base_dirs else []) + base_dirs
+cron_path = ':'.join(cron_dirs)
+text = open(path, encoding='utf-8').read().splitlines()
+out = []
+inside = False
 for line in text:
-    if line==start: inside=True; continue
-    if line==end: inside=False; continue
-    if not inside: out.append(line)
-while out and not out[-1].strip(): out.pop()
-if out: out.append('')
-cmd=f"{expr} {shlex.quote(script)} run >>/var/log/quark-backup.log 2>&1"
+    if line == start:
+        inside = True
+        continue
+    if line == end:
+        inside = False
+        continue
+    if not inside:
+        out.append(line)
+while out and not out[-1].strip():
+    out.pop()
+if out:
+    out.append('')
+cmd = f"{expr} PATH={shlex.quote(cron_path)} {shlex.quote(script_path)} run >>{shlex.quote(log_file)} 2>&1"
 out += [start, cmd, end]
 print('\n'.join(out))
 PY
   crontab "$tmp"
   rm -f "$tmp" "$current_file"
+  mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
   ok "定时任务已安装：$cron_expr"
 }
 
@@ -494,7 +794,10 @@ PY
 show_status() {
   ensure_environment
   load_config
+  local cli_ver
+  cli_ver=$(get_installed_skill_version)
   printf '%b夸克网盘账号%b\n' "$C_BOLD" "$C_RESET"
+  [[ -n "$cli_ver" ]] && printf '官方 CLI：v%s\n' "$cli_ver"
   if ! show_user_info; then warn "当前未授权，可运行：$0 login"; fi
   printf '\n%b备份设置%b\n' "$C_BOLD" "$C_RESET"
   if ((${#SOURCE_PATHS[@]} == 0)); then
@@ -548,7 +851,7 @@ setup_interactive() {
   IFS=',' read -r -a SOURCE_PATHS <<< "$raw"
   local cleaned=()
   for p in "${SOURCE_PATHS[@]}"; do
-    p=$(printf '%s' "$p" | python3 -c 'import sys; print(sys.stdin.read().strip(), end="")')
+    p=$(normalize_path "$p")
     [[ -n "$p" ]] && cleaned+=("$p")
   done
   SOURCE_PATHS=("${cleaned[@]}")
@@ -559,6 +862,7 @@ setup_interactive() {
     direct) ;;
     archive)
       LOCAL_DIR=$(prompt_default "本地临时压缩包目录" "$LOCAL_DIR")
+      LOCAL_DIR=$(normalize_path "$LOCAL_DIR")
       ARCHIVE_PREFIX=$(prompt_default "压缩包文件名前缀" "$ARCHIVE_PREFIX")
       local keep_answer
       keep_answer=$(prompt_default "上传后保留本地副本？(y/N)" "$([[ "$KEEP_LOCAL" == "1" ]] && printf 'y' || printf 'N')")
@@ -601,7 +905,10 @@ set_config_noninteractive() {
     case "$1" in
       --source)
         (($# >= 2)) || die "--source 缺少路径"
-        new_sources+=("$2"); shift 2 ;;
+        local norm_source
+        norm_source=$(normalize_path "$2")
+        [[ -n "$norm_source" ]] || die "--source 路径不能为空"
+        new_sources+=("$norm_source"); shift 2 ;;
       --remote-dir)
         (($# >= 2)) || die "--remote-dir 缺少名称"
         REMOTE_DIR="$2"; shift 2 ;;
@@ -610,7 +917,9 @@ set_config_noninteractive() {
         BACKUP_MODE="$2"; shift 2 ;;
       --local-dir)
         (($# >= 2)) || die "--local-dir 缺少路径"
-        LOCAL_DIR="$2"; shift 2 ;;
+        LOCAL_DIR="$(normalize_path "$2")"
+        [[ -n "$LOCAL_DIR" ]] || die "--local-dir 路径不能为空"
+        shift 2 ;;
       --prefix)
         (($# >= 2)) || die "--prefix 缺少值"
         ARCHIVE_PREFIX="$2"; shift 2 ;;
@@ -648,11 +957,24 @@ set_config_noninteractive() {
   fi
 }
 
+interactive_unbind_menu() {
+  printf '\n1) 直接撤销本机授权并清除登录态（logout，推荐切换账号）\n2) 获取夸克 App 解除授权地址（unauthorize）\n0) 返回\n'
+  printf '请选择：'
+  local subchoice
+  IFS= read -r subchoice
+  case "$subchoice" in
+    1) logout || true ;;
+    2) unauthorize || true ;;
+    0) ;;
+    *) warn "无效选项" ;;
+  esac
+}
+
 interactive_menu() {
   [[ -t 0 ]] || { usage; exit 1; }
   while true; do
     printf '\n%b夸克网盘一键备份%b\n' "$C_BOLD" "$C_RESET"
-    printf '1) 登录 / 重新授权\n2) 设置备份与定时计划\n3) 立即备份\n4) 查看状态\n5) 关闭定时任务\n0) 退出\n'
+    printf '1) 登录 / 授权\n2) 设置备份与定时计划\n3) 立即备份\n4) 查看状态\n5) 关闭定时任务\n6) 更新夸克官方 CLI\n7) 退出登录 / 解除授权\n0) 退出\n'
     printf '请选择：'
     local choice
     IFS= read -r choice
@@ -662,6 +984,8 @@ interactive_menu() {
       3) run_backup ;;
       4) show_status ;;
       5) disable_schedule ;;
+      6) update_skill || true ;;
+      7) interactive_unbind_menu ;;
       0) exit 0 ;;
       *) warn "无效选项" ;;
     esac
@@ -676,7 +1000,10 @@ main() {
       shift
       if (($#)); then set_config_noninteractive "$@"; else setup_interactive; fi
       ;;
-    login) shift; login "${1:-}" ;;
+    login) shift; login "$@" ;;
+    logout) logout ;;
+    unauthorize) unauthorize ;;
+    update) shift; update_skill "$@" ;;
     status) show_status ;;
     run|backup) run_backup ;;
     schedule) install_schedule ;;
